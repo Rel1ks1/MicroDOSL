@@ -1,0 +1,14 @@
+# Rust / Cargo
+/target/
+
+# Generated boot/disk images and build artifacts
+/build/
+
+# Local editor/OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Logs / temp
+*.log
