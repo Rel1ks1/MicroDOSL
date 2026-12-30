@@ -2,6 +2,8 @@
 
 A minimal graphical operating system (kernel) written in Rust for `i686` (x86 protected mode).
 
+> For continuation/handoff details, see [HANDOFF.md](./HANDOFF.md).
+
 ## Features
 
 - MicroDOSL init system (boot stages + service startup)
