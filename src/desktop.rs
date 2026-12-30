@@ -29,13 +29,24 @@ static mut LOGIN_FOCUS_PASS: bool = false;
 static mut LOGIN_ERROR: bool = false;
 
 // Terminal
-const TERM_LINES: usize = 17;
+const TERM_LINES: usize = 128;
+const TERM_VIEW: usize = 17;
 const TERM_COLS: usize = 60;
 static mut TERM_BUF: [[u8; TERM_COLS]; TERM_LINES] = [[0; TERM_COLS]; TERM_LINES];
 static mut TERM_LEN: [usize; TERM_LINES] = [0; TERM_LINES];
 static mut TERM_LINE_COUNT: usize = 0;
 static mut TERM_INPUT: [u8; TERM_COLS] = [0; TERM_COLS];
 static mut TERM_INPUT_LEN: usize = 0;
+static mut TERM_CURSOR: usize = 0;
+static mut TERM_SCROLL: usize = 0; // lines from bottom (0 = follow latest)
+
+const HIST_MAX: usize = 16;
+static mut HIST_BUF: [[u8; TERM_COLS]; HIST_MAX] = [[0; TERM_COLS]; HIST_MAX];
+static mut HIST_LEN: [usize; HIST_MAX] = [0; HIST_MAX];
+static mut HIST_COUNT: usize = 0;
+static mut HIST_POS: usize = 0; // 0..=HIST_COUNT, HIST_COUNT means "new input"
+static mut HIST_SAVED: [u8; TERM_COLS] = [0; TERM_COLS];
+static mut HIST_SAVED_LEN: usize = 0;
 
 // Files app state
 static mut FILES_INPUT: [u8; 16] = [0; 16];
@@ -64,7 +75,8 @@ pub fn run() -> ! {
     let mut last_sec: u8 = 255;
 
     loop {
-        mouse::poll();
+        // Input is IRQ-driven (keyboard/mouse). We just observe state.
+        core::hint::spin_loop();
         let (mx, my, buttons) = mouse::state();
         let left = buttons & 0x01 != 0;
         let clicked = left && !unsafe { PREV_LEFT };
@@ -98,9 +110,9 @@ pub fn run() -> ! {
             unsafe { DIRTY = false; }
         }
 
-        // small pause (keep mouse responsive)
-        for _ in 0..500 {
-            core::hint::spin_loop();
+        // Yield CPU when idle; timer/keyboard/mouse IRQs will wake and preempt as needed.
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
         }
     }
 }
@@ -317,9 +329,11 @@ fn draw_login() {
     graphics::fill_rect(300, 350, 260, 28, if pass_active { 0x111827 } else { 0x0B1220 });
     graphics::draw_rect(300, 350, 260, 28, if pass_active { 0x60A5FA } else { 0x6B7280 });
     unsafe {
-        let mut stars = [b'*'; 16];
+        let stars = [b'*'; 16];
         let n = LOGIN_PASS_LEN;
-        if let Ok(s)=core::str::from_utf8(&stars[..n]) { graphics::draw_text(308, 356, s, 0xF9FAFB, None); }
+        if let Ok(s) = core::str::from_utf8(&stars[..n]) {
+            graphics::draw_text(308, 356, s, 0xF9FAFB, None);
+        }
     }
 
     // button
@@ -506,8 +520,14 @@ fn draw_terminal_window() {
 
     let mut line_y = y + 54;
     unsafe {
-        let mut i = 0usize;
-        while i < TERM_LINE_COUNT && i < TERM_LINES {
+        let total = TERM_LINE_COUNT;
+        let max_scroll = total.saturating_sub(TERM_VIEW);
+        let scroll = if TERM_SCROLL > max_scroll { max_scroll } else { TERM_SCROLL };
+        let start = max_scroll.saturating_sub(scroll);
+        let end = core::cmp::min(total, start + TERM_VIEW);
+
+        let mut i = start;
+        while i < end {
             let len = TERM_LEN[i];
             if len > 0 {
                 if let Ok(s) = core::str::from_utf8(&TERM_BUF[i][..len]) {
@@ -517,15 +537,48 @@ fn draw_terminal_window() {
             line_y += 18;
             i += 1;
         }
-        let mut prompt = [0u8; 80];
-        let prefix = b"microdosl> ";
-        let mut n = 0usize;
-        for &b in prefix.iter() { prompt[n] = b; n += 1; }
-        let mut j = 0usize;
-        while j < TERM_INPUT_LEN && n < prompt.len() { prompt[n] = TERM_INPUT[j]; n += 1; j += 1; }
-        if n < prompt.len() { prompt[n] = b'_'; n += 1; }
-        if let Ok(s) = core::str::from_utf8(&prompt[..n]) {
-            graphics::draw_text(x + 18, line_y, s, 0xA7F3D0, None);
+
+        // Prompt is shown only when following the latest output.
+        if scroll == 0 {
+            let mut prompt = [0u8; 96];
+            let prefix = b"microdosl> ";
+            let mut n = 0usize;
+            for &b in prefix.iter() {
+                prompt[n] = b;
+                n += 1;
+            }
+            let mut j = 0usize;
+            let cursor = if TERM_CURSOR > TERM_INPUT_LEN { TERM_INPUT_LEN } else { TERM_CURSOR };
+            while j < TERM_INPUT_LEN && n + 1 < prompt.len() {
+                if j == cursor {
+                    prompt[n] = b'_';
+                    n += 1;
+                }
+                prompt[n] = TERM_INPUT[j];
+                n += 1;
+                j += 1;
+            }
+            if cursor >= TERM_INPUT_LEN && n < prompt.len() {
+                prompt[n] = b'_';
+                n += 1;
+            } else if j == TERM_INPUT_LEN && cursor < TERM_INPUT_LEN {
+                // cursor was drawn inside; nothing extra
+            }
+            if let Ok(s) = core::str::from_utf8(&prompt[..n]) {
+                graphics::draw_text(x + 18, line_y, s, 0xA7F3D0, None);
+            }
+        } else {
+            // Scroll indicator
+            let mut ind = [0u8; 24];
+            let label = b"[scrollback PgDn]";
+            let mut n = 0usize;
+            while n < label.len() {
+                ind[n] = label[n];
+                n += 1;
+            }
+            if let Ok(s) = core::str::from_utf8(&ind[..n]) {
+                graphics::draw_text(x + 18, line_y, s, 0xFBBF24, None);
+            }
         }
     }
 }
@@ -538,14 +591,36 @@ fn draw_taskbar() {
     graphics::draw_text(18, 572, "MicroDOSL", WHITE, None);
     graphics::draw_text(150, 572, "Desktop ready | FAT12 | Mouse | Keyboard", 0xD1D5DB, None);
 
+    // Uptime indicator (proves PIT/IRQ timer is alive)
+    let up_secs = (crate::idt::ticks() / 100) as u32;
+    let mut ubuf = [0u8; 16];
+    let mut un = 0usize;
+    let p = b"up ";
+    while un < p.len() { ubuf[un] = p[un]; un += 1; }
+    let mut nbuf = [0u8; 16];
+    let nn = fmt_u32(up_secs, &mut nbuf);
+    let mut i = 0usize;
+    while i < nn && un < ubuf.len() { ubuf[un] = nbuf[i]; un += 1; i += 1; }
+    if un < ubuf.len() { ubuf[un] = b's'; un += 1; }
+    if let Ok(s) = core::str::from_utf8(&ubuf[..un]) {
+        graphics::fill_rect(610, 566, 80, 28, 0x111827);
+        graphics::draw_rect(610, 566, 80, 28, 0x4B5563);
+        graphics::draw_text(618, 572, s, 0xA7F3D0, None);
+    }
+
     let sec = bcd_to_bin(read_rtc(0x00));
     let min = bcd_to_bin(read_rtc(0x02));
     let hour = bcd_to_bin(read_rtc(0x04));
     let mut buf = [0u8; 8];
-    buf[0] = (hour/10)+b'0'; buf[1]=(hour%10)+b'0'; buf[2]=b':';
-    buf[3] = (min/10)+b'0'; buf[4]=(min%10)+b'0'; buf[5]=b':';
-    buf[6] = (sec/10)+b'0'; buf[7]=(sec%10)+b'0';
-    if let Ok(s)=core::str::from_utf8(&buf[..8]) {
+    buf[0] = (hour / 10) + b'0';
+    buf[1] = (hour % 10) + b'0';
+    buf[2] = b':';
+    buf[3] = (min / 10) + b'0';
+    buf[4] = (min % 10) + b'0';
+    buf[5] = b':';
+    buf[6] = (sec / 10) + b'0';
+    buf[7] = (sec % 10) + b'0';
+    if let Ok(s) = core::str::from_utf8(&buf[..8]) {
         graphics::fill_rect(700, 566, 90, 28, 0x111827);
         graphics::draw_rect(700, 566, 90, 28, 0x4B5563);
         graphics::draw_text(712, 572, s, 0xF9FAFB, None);
@@ -557,117 +632,460 @@ fn term_reset() {
     unsafe {
         TERM_LINE_COUNT = 0;
         TERM_INPUT_LEN = 0;
-        for i in 0..TERM_LINES { TERM_LEN[i]=0; let mut j=0; while j<TERM_COLS { TERM_BUF[i][j]=0; j+=1; } }
-        for j in 0..TERM_COLS { TERM_INPUT[j]=0; }
+        TERM_CURSOR = 0;
+        TERM_SCROLL = 0;
+        for i in 0..TERM_LINES {
+            TERM_LEN[i] = 0;
+            let mut j = 0;
+            while j < TERM_COLS {
+                TERM_BUF[i][j] = 0;
+                j += 1;
+            }
+        }
+        for j in 0..TERM_COLS {
+            TERM_INPUT[j] = 0;
+        }
+        // Keep command history across `clear` (shell-like behavior).
     }
 }
+
 fn term_push_line(bytes: &[u8]) {
     unsafe {
         if TERM_LINE_COUNT >= TERM_LINES {
             let mut i = 1usize;
-            while i < TERM_LINES { TERM_BUF[i-1]=TERM_BUF[i]; TERM_LEN[i-1]=TERM_LEN[i]; i+=1; }
+            while i < TERM_LINES {
+                TERM_BUF[i - 1] = TERM_BUF[i];
+                TERM_LEN[i - 1] = TERM_LEN[i];
+                i += 1;
+            }
             TERM_LINE_COUNT = TERM_LINES - 1;
         }
         let idx = TERM_LINE_COUNT;
         let mut n = 0usize;
-        while n < bytes.len() && n < TERM_COLS { TERM_BUF[idx][n]=bytes[n]; n+=1; }
-        TERM_LEN[idx]=n;
+        while n < bytes.len() && n < TERM_COLS {
+            TERM_BUF[idx][n] = bytes[n];
+            n += 1;
+        }
+        // clear remainder for stale bytes
+        let mut j = n;
+        while j < TERM_COLS {
+            TERM_BUF[idx][j] = 0;
+            j += 1;
+        }
+        TERM_LEN[idx] = n;
         TERM_LINE_COUNT += 1;
+        // Auto-follow when user was at bottom.
+        if TERM_SCROLL == 0 {
+            // no-op, view is anchored to bottom
+        } else {
+            // keep the same content under view by increasing scroll offset
+            TERM_SCROLL += 1;
+            let max_scroll = TERM_LINE_COUNT.saturating_sub(TERM_VIEW);
+            if TERM_SCROLL > max_scroll {
+                TERM_SCROLL = max_scroll;
+            }
+        }
     }
 }
-fn term_print_line(s: &str) { term_push_line(s.as_bytes()); }
+pub fn term_clear() { term_reset(); }
+
+pub fn term_print_line(s: &str) {
+    term_push_line(s.as_bytes());
+}
+
+fn term_set_input(bytes: &[u8], len: usize) {
+    unsafe {
+        let mut i = 0usize;
+        while i < TERM_COLS {
+            TERM_INPUT[i] = 0;
+            i += 1;
+        }
+        let mut n = 0usize;
+        while n < len && n < TERM_COLS {
+            TERM_INPUT[n] = bytes[n];
+            n += 1;
+        }
+        TERM_INPUT_LEN = n;
+        TERM_CURSOR = n;
+    }
+}
+
+fn term_history_push(bytes: &[u8], len: usize) {
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        // avoid duplicate consecutive entry
+        if HIST_COUNT > 0 {
+            let last = HIST_COUNT - 1;
+            if HIST_LEN[last] == len {
+                let mut same = true;
+                let mut i = 0usize;
+                while i < len {
+                    if HIST_BUF[last][i] != bytes[i] {
+                        same = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if same {
+                    HIST_POS = HIST_COUNT;
+                    return;
+                }
+            }
+        }
+
+        if HIST_COUNT >= HIST_MAX {
+            let mut i = 1usize;
+            while i < HIST_MAX {
+                HIST_BUF[i - 1] = HIST_BUF[i];
+                HIST_LEN[i - 1] = HIST_LEN[i];
+                i += 1;
+            }
+            HIST_COUNT = HIST_MAX - 1;
+        }
+        let idx = HIST_COUNT;
+        let mut i = 0usize;
+        while i < TERM_COLS {
+            HIST_BUF[idx][i] = 0;
+            i += 1;
+        }
+        let mut n = 0usize;
+        while n < len && n < TERM_COLS {
+            HIST_BUF[idx][n] = bytes[n];
+            n += 1;
+        }
+        HIST_LEN[idx] = n;
+        HIST_COUNT += 1;
+        HIST_POS = HIST_COUNT;
+    }
+}
+
+fn term_history_up() {
+    unsafe {
+        if HIST_COUNT == 0 {
+            return;
+        }
+        if HIST_POS == HIST_COUNT {
+            // save current input
+            let mut i = 0usize;
+            while i < TERM_COLS {
+                HIST_SAVED[i] = TERM_INPUT[i];
+                i += 1;
+            }
+            HIST_SAVED_LEN = TERM_INPUT_LEN;
+        }
+        if HIST_POS > 0 {
+            HIST_POS -= 1;
+            let len = HIST_LEN[HIST_POS];
+            // copy into local to avoid borrowing static mut twice
+            let mut tmp = [0u8; TERM_COLS];
+            let mut i = 0usize;
+            while i < len {
+                tmp[i] = HIST_BUF[HIST_POS][i];
+                i += 1;
+            }
+            term_set_input(&tmp, len);
+        }
+    }
+}
+
+fn term_history_down() {
+    unsafe {
+        if HIST_COUNT == 0 {
+            return;
+        }
+        if HIST_POS < HIST_COUNT {
+            HIST_POS += 1;
+            if HIST_POS == HIST_COUNT {
+                let mut tmp = [0u8; TERM_COLS];
+                let mut i = 0usize;
+                while i < HIST_SAVED_LEN {
+                    tmp[i] = HIST_SAVED[i];
+                    i += 1;
+                }
+                term_set_input(&tmp, HIST_SAVED_LEN);
+            } else {
+                let len = HIST_LEN[HIST_POS];
+                let mut tmp = [0u8; TERM_COLS];
+                let mut i = 0usize;
+                while i < len {
+                    tmp[i] = HIST_BUF[HIST_POS][i];
+                    i += 1;
+                }
+                term_set_input(&tmp, len);
+            }
+        }
+    }
+}
 
 fn handle_terminal_key(ch: char) {
     unsafe {
         match ch {
             '\n' => {
+                TERM_SCROLL = 0;
                 let mut line = [0u8; 80];
                 let prefix = b"microdosl> ";
                 let mut n = 0usize;
-                for &b in prefix.iter() { line[n]=b; n+=1; }
-                let mut i=0usize;
-                while i < TERM_INPUT_LEN && n < line.len() { line[n]=TERM_INPUT[i]; n+=1; i+=1; }
+                for &b in prefix.iter() {
+                    line[n] = b;
+                    n += 1;
+                }
+                let mut i = 0usize;
+                while i < TERM_INPUT_LEN && n < line.len() {
+                    line[n] = TERM_INPUT[i];
+                    n += 1;
+                    i += 1;
+                }
                 term_push_line(&line[..n]);
 
                 let mut cmd_buf = [0u8; TERM_COLS];
                 let mut k = 0usize;
-                while k < TERM_INPUT_LEN && k < TERM_COLS { cmd_buf[k]=TERM_INPUT[k]; k+=1; }
-                let cmd = core::str::from_utf8(&cmd_buf[..k]).unwrap_or("");
+                while k < TERM_INPUT_LEN && k < TERM_COLS {
+                    cmd_buf[k] = TERM_INPUT[k];
+                    k += 1;
+                }
+                let cmd_len = k;
+                let cmd = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
+
+                let trimmed_len = {
+                    let mut t = cmd_len;
+                    while t > 0 && cmd_buf[t - 1] == b' ' {
+                        t -= 1;
+                    }
+                    t
+                };
+                if trimmed_len > 0 {
+                    term_history_push(&cmd_buf, cmd_len);
+                } else {
+                    HIST_POS = HIST_COUNT;
+                }
+
                 execute_command(cmd);
 
                 TERM_INPUT_LEN = 0;
-                for j in 0..TERM_COLS { TERM_INPUT[j]=0; }
+                TERM_CURSOR = 0;
+                for j in 0..TERM_COLS {
+                    TERM_INPUT[j] = 0;
+                }
             }
             '\x08' => {
-                if TERM_INPUT_LEN > 0 { TERM_INPUT_LEN -= 1; TERM_INPUT[TERM_INPUT_LEN] = 0; }
+                TERM_SCROLL = 0;
+                if TERM_CURSOR > 0 && TERM_INPUT_LEN > 0 {
+                    let mut i = TERM_CURSOR - 1;
+                    while i + 1 < TERM_INPUT_LEN {
+                        TERM_INPUT[i] = TERM_INPUT[i + 1];
+                        i += 1;
+                    }
+                    TERM_INPUT_LEN -= 1;
+                    TERM_INPUT[TERM_INPUT_LEN] = 0;
+                    TERM_CURSOR -= 1;
+                }
+            }
+            c if c == crate::keyboard::KEY_UP => {
+                TERM_SCROLL = 0;
+                term_history_up();
+            }
+            c if c == crate::keyboard::KEY_DOWN => {
+                TERM_SCROLL = 0;
+                term_history_down();
+            }
+            c if c == crate::keyboard::KEY_LEFT => {
+                TERM_SCROLL = 0;
+                if TERM_CURSOR > 0 {
+                    TERM_CURSOR -= 1;
+                }
+            }
+            c if c == crate::keyboard::KEY_RIGHT => {
+                TERM_SCROLL = 0;
+                if TERM_CURSOR < TERM_INPUT_LEN {
+                    TERM_CURSOR += 1;
+                }
+            }
+            c if c == crate::keyboard::KEY_PGUP => {
+                let max_scroll = TERM_LINE_COUNT.saturating_sub(TERM_VIEW);
+                let step = TERM_VIEW.saturating_sub(1);
+                TERM_SCROLL = core::cmp::min(max_scroll, TERM_SCROLL + step);
+            }
+            c if c == crate::keyboard::KEY_PGDN => {
+                let step = TERM_VIEW.saturating_sub(1);
+                TERM_SCROLL = TERM_SCROLL.saturating_sub(step);
+            }
+            c if c == crate::keyboard::KEY_HOME => {
+                TERM_SCROLL = 0;
+                TERM_CURSOR = 0;
+            }
+            c if c == crate::keyboard::KEY_END => {
+                TERM_SCROLL = 0;
+                TERM_CURSOR = TERM_INPUT_LEN;
+            }
+            c if c == crate::keyboard::KEY_DELETE => {
+                TERM_SCROLL = 0;
+                if TERM_CURSOR < TERM_INPUT_LEN {
+                    let mut i = TERM_CURSOR;
+                    while i + 1 < TERM_INPUT_LEN {
+                        TERM_INPUT[i] = TERM_INPUT[i + 1];
+                        i += 1;
+                    }
+                    TERM_INPUT_LEN -= 1;
+                    TERM_INPUT[TERM_INPUT_LEN] = 0;
+                }
             }
             _ => {
+                TERM_SCROLL = 0;
                 let b = ch as u8;
                 if b >= 0x20 && b <= 0x7E && TERM_INPUT_LEN + 1 < TERM_COLS {
-                    TERM_INPUT[TERM_INPUT_LEN] = b;
+                    // insert at cursor
+                    let mut i = TERM_INPUT_LEN;
+                    while i > TERM_CURSOR {
+                        TERM_INPUT[i] = TERM_INPUT[i - 1];
+                        i -= 1;
+                    }
+                    TERM_INPUT[TERM_CURSOR] = b;
                     TERM_INPUT_LEN += 1;
+                    TERM_CURSOR += 1;
                 }
             }
         }
     }
 }
 
+fn copy_name_to_buf(s: &str, out: &mut [u8]) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0usize;
+    while n < b.len() && n < out.len() { out[n] = b[n]; n += 1; }
+    n
+}
+
+fn make_elf_name(cmd: &str, out: &mut [u8; 12]) -> usize {
+    let bytes = cmd.as_bytes();
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() && n < 8 {
+        let mut c = bytes[i];
+        if c >= b'a' && c <= b'z' { c -= 32; }
+        if c == b'.' || c == b' ' { break; }
+        out[n] = c; n += 1; i += 1;
+    }
+    let ext = b".ELF";
+    let mut j = 0usize;
+    while j < ext.len() && n < out.len() { out[n] = ext[j]; n += 1; j += 1; }
+    n
+}
+
+fn exec_elf_with_argv(file: &str, argv: &[&[u8]]) {
+    static mut EXEC_BUF: [u8; 64 * 1024] = [0; 64 * 1024];
+    let buf = unsafe { &mut EXEC_BUF[..] };
+    if let Some(n) = crate::fs::read_file(file, buf) {
+        match crate::elf::load_elf32_with_args(&buf[..n], argv) {
+            Some(img) => {
+                if let Some(tid) = crate::sched::add_user_task_with_pd(img.entry, img.user_stack_top, img.pd_phys, true) {
+                    while !crate::sched::task_is_done(tid) {
+                        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)); }
+                    }
+                } else {
+                    term_print_line("exec: no task slot");
+                    crate::paging::free_user_address_space(img.pd_phys);
+                }
+            }
+            None => term_print_line("exec: invalid ELF32"),
+        }
+    } else {
+        term_print_line("exec: file not found");
+    }
+}
+
+fn is_system_command(cmd: &str) -> bool {
+    matches!(cmd,
+        "reboot"|"shutdown"|"usermode"|"exec"|
+        "help"|"ls"|"dir"|"cat"|"type"|"write"|"touch"|"rm"|"del"|"stat"|"df"|"echo"|"calc"|
+        "time"|"uptime"|"whoami"|"pwd"|"about"|"uname"|"api"|"syscall"|"rings"|"pf_test"|
+        "initctl"|"cpuinfo"|"lspci"|"gpuinfo"|"hwinfo"|"tar"|"clear"
+    )
+}
+
+fn try_exec_elf_command(cmd: &str, args: &str, _line: &str) -> bool {
+    // only try plain command names (no path separators)
+    let cb = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < cb.len() {
+        if cb[i] == b'/' || cb[i] == b'\\' { return false; }
+        i += 1;
+    }
+    let mut name = [0u8; 12];
+    let n = make_elf_name(cmd, &mut name);
+    if n == 0 { return false; }
+    let name_str = match core::str::from_utf8(&name[..n]) { Ok(s) => s, Err(_) => return false };
+
+    // Check existence by trying to read; exec_elf_with_argv will print error only if found+invalid.
+    // So probe first.
+    let mut probe = [0u8; 4];
+    let exists = crate::fs::read_file(name_str, &mut probe).is_some();
+    if !exists { return false; }
+
+    let mut argv0: [u8; 64] = [0; 64];
+    let argv0_len = copy_name_to_buf(cmd, &mut argv0);
+    let mut argv1: [u8; 96] = [0; 96];
+    let argv1_len = copy_name_to_buf(args, &mut argv1);
+    let mut argv: [&[u8]; 2] = [&[]; 2];
+    let mut argc = 0usize;
+    if argv0_len > 0 { argv[argc] = &argv0[..argv0_len]; argc += 1; }
+    if argv1_len > 0 { argv[argc] = &argv1[..argv1_len]; argc += 1; }
+    exec_elf_with_argv(name_str, &argv[..argc]);
+    true
+}
+
 fn execute_command(line: &str) {
     let line = trim(line);
     if line.is_empty() { return; }
-    let (cmd, args) = split_first(line);
+    let (cmd, _args) = split_first(line);
     match cmd {
+        "reboot" => {
+            term_print_line("Rebooting...");
+            outb(0x64, 0xFE);
+        }
+        "shutdown" => {
+            term_print_line("Halting CPU...");
+            loop { unsafe { core::arch::asm!("cli; hlt"); } }
+        }
+        "clear" => {
+            term_clear();
+            term_print_line("MicroDOSL Terminal (type 'help')");
+        }
         "help" => {
-            term_print_line("Commands: help, clear, about, uname, ls, dir,");
-            term_print_line("  cat <file>, echo <text>, calc <a op b>,");
-            term_print_line("  time, whoami, pwd, api, cpuinfo, lspci,");
-            term_print_line("  hwinfo, gpuinfo, rings, initctl, tar,");
-            term_print_line("  uname, reboot, shutdown");
+            term_print_line("Kernel commands: help clear reboot shutdown");
+            term_print_line("Disk ELF apps: hello sysinfo cat ls write rm stat df uptime time calc");
+            term_print_line("Run: <name> [args]  (auto-loads NAME.ELF from disk)");
+            term_print_line("Exec: exec <file.elf> [args]");
         }
-        "clear" => term_reset(),
-        "about" => {
-            term_print_line("MicroDOSL v0.4.0");
-            term_print_line("Graphical Rust OS with FAT12 and init system.");
+        "exec" => {
+            let argline = trim(_args);
+            if argline.is_empty() { term_print_line("usage: exec <file.elf> [args...]"); return; }
+            let (file, rest) = split_first(argline);
+            let mut argv0: [u8; 64] = [0; 64];
+            let argv0_len = copy_name_to_buf(file, &mut argv0);
+            let mut argv1: [u8; 96] = [0; 96];
+            let argv1_len = copy_name_to_buf(rest, &mut argv1);
+            let mut argv: [&[u8]; 2] = [&[]; 2];
+            let mut argc = 0usize;
+            if argv0_len > 0 { argv[argc] = &argv0[..argv0_len]; argc += 1; }
+            if argv1_len > 0 { argv[argc] = &argv1[..argv1_len]; argc += 1; }
+            exec_elf_with_argv(file, &argv[..argc]);
         }
-        "uname" => term_print_line("MicroDOSL 0.4.0 i686 bare-metal"),
-        "whoami" => term_print_line("root"),
-        "pwd" => term_print_line("A:/"),
-        "ls" | "dir" => cmd_ls(),
-        "cat" | "type" => cmd_cat(trim(args)),
-        "echo" => term_print_line(args),
-        "calc" => cmd_calc(args),
-        "time" => cmd_time(),
-        "api" => {
-            term_print_line("MicroDOSL Kernel API v1");
-            term_print_line("  SYS_GET_TIME  (1)");
-            term_print_line("  SYS_LIST_FILES(2)");
-            term_print_line("  SYS_READ_FILE (3)");
-            term_print_line("  SYS_SYSINFO   (4)");
-            term_print_line("Call via kernel API module (int 0x80 planned).");
+        _ => {
+            // Auto-run external ELF app from disk: <CMD>.ELF [args...]
+            if try_exec_elf_command(cmd, trim(_args), line) {
+                return;
+            }
+            let mut msg = [0u8; 64];
+            let prefix = b"Unknown command: ";
+            let mut n=0usize;
+            while n < prefix.len() && n < msg.len() { msg[n]=prefix[n]; n+=1; }
+            let cb = cmd.as_bytes();
+            let mut i=0usize;
+            while i < cb.len() && n < msg.len() { msg[n]=cb[i]; n+=1; i+=1; }
+            if let Ok(sline) = core::str::from_utf8(&msg[..n]) { term_print_line(sline); }
         }
-        "cpuinfo" => cmd_cpuinfo(),
-        "lspci" => cmd_lspci(),
-        "hwinfo" => { cmd_cpuinfo(); cmd_lspci(); cmd_gpuinfo(); }
-        "gpuinfo" => cmd_gpuinfo(),
-        "rings" => {
-            let r = crate::gdt::current_ring();
-            if r == 0 { term_print_line("Current privilege: ring 0 (kernel mode)"); }
-            else { term_print_line("Current privilege: ring 3 (user mode)"); }
-            term_print_line("GDT: kernel/user code+data segments loaded.");
-        }
-        "initctl" => {
-            term_print_line("microdosl-init.target (systemd-like)");
-            term_print_line("  [OK] serial.service");
-            term_print_line("  [OK] graphics.service");
-            term_print_line("  [OK] gdt.service");
-            term_print_line("  [OK] input.service");
-            term_print_line("  [OK] fat12.service");
-            term_print_line("  [OK] login.service");
-        }
-        "tar" => cmd_tar(trim(args)),
-        "reboot" => reboot(),
-        "shutdown" | "poweroff" => shutdown(),
-        _ => term_print_line("Unknown command. Type 'help'."),
     }
 }
 
@@ -722,9 +1140,177 @@ fn cmd_cat(name: &str) {
     }
 }
 
+fn cmd_write(args: &str) {
+    let args = trim(args);
+    if args.is_empty() {
+        term_print_line("Usage: write <file> <text>");
+        return;
+    }
+    let (name, text) = split_first(args);
+    if name.is_empty() || trim(text).is_empty() {
+        term_print_line("Usage: write <file> <text>");
+        return;
+    }
+    // Append a trailing newline for convenience.
+    let mut buf = [0u8; 512];
+    let bytes = text.as_bytes();
+    let mut n = 0usize;
+    while n < bytes.len() && n + 1 < buf.len() {
+        buf[n] = bytes[n];
+        n += 1;
+    }
+    buf[n] = b'\n';
+    n += 1;
+    if fs::write_file(name, &buf[..n]) {
+        term_print_line("ok");
+    } else {
+        term_print_line("write failed (no space or invalid name)");
+    }
+}
+
+fn cmd_touch(args: &str) {
+    let name = trim(args);
+    if name.is_empty() {
+        term_print_line("Usage: touch <file>");
+        return;
+    }
+    if fs::stat_file(name).is_some() {
+        term_print_line("ok (exists)");
+        return;
+    }
+    if fs::write_file(name, b"") {
+        term_print_line("ok");
+    } else {
+        term_print_line("touch failed");
+    }
+}
+
+fn cmd_rm(args: &str) {
+    let name = trim(args);
+    if name.is_empty() {
+        term_print_line("Usage: rm <file>");
+        return;
+    }
+    if fs::delete_file(name) {
+        term_print_line("deleted");
+    } else {
+        term_print_line("file not found");
+    }
+}
+
+fn cmd_stat(args: &str) {
+    let name = trim(args);
+    if name.is_empty() {
+        term_print_line("Usage: stat <file>");
+        return;
+    }
+    match fs::stat_file(name) {
+        Some((size, cluster)) => {
+            let mut line = [0u8; 64];
+            let p = b"name: ";
+            let mut n = 0usize;
+            while n < p.len() { line[n] = p[n]; n += 1; }
+            let nb = name.as_bytes();
+            let mut i = 0usize;
+            while i < nb.len() && n < line.len() { line[n] = nb[i]; n += 1; i += 1; }
+            if let Ok(s) = core::str::from_utf8(&line[..n]) { term_print_line(s); }
+
+            let mut l2 = [0u8; 48];
+            let p2 = b"size: ";
+            let mut n2 = 0usize;
+            while n2 < p2.len() { l2[n2] = p2[n2]; n2 += 1; }
+            let mut sb = [0u8; 16];
+            let sn = fmt_u32(size, &mut sb);
+            let mut j = 0usize;
+            while j < sn && n2 < l2.len() { l2[n2] = sb[j]; n2 += 1; j += 1; }
+            let suf = b" bytes";
+            j = 0;
+            while j < suf.len() && n2 < l2.len() { l2[n2] = suf[j]; n2 += 1; j += 1; }
+            if let Ok(s) = core::str::from_utf8(&l2[..n2]) { term_print_line(s); }
+
+            let mut l3 = [0u8; 32];
+            let p3 = b"first cluster: ";
+            let mut n3 = 0usize;
+            while n3 < p3.len() { l3[n3] = p3[n3]; n3 += 1; }
+            let mut cb = [0u8; 16];
+            let cn = fmt_u32(cluster as u32, &mut cb);
+            j = 0;
+            while j < cn && n3 < l3.len() { l3[n3] = cb[j]; n3 += 1; j += 1; }
+            if let Ok(s) = core::str::from_utf8(&l3[..n3]) { term_print_line(s); }
+        }
+        None => term_print_line("file not found"),
+    }
+}
+
+fn cmd_df() {
+    let total = fs::total_space() as u32;
+    let used = fs::used_space() as u32;
+    let free = total.saturating_sub(used);
+
+    let mut line = [0u8; 64];
+    let p = b"FAT12 RAM disk: used ";
+    let mut n = 0usize;
+    while n < p.len() { line[n] = p[n]; n += 1; }
+    let mut b1 = [0u8; 16]; let s1 = fmt_u32(used, &mut b1);
+    let mut i=0usize; while i<s1 && n<line.len() { line[n]=b1[i]; n+=1; i+=1; }
+    let mid = b" / ";
+    i=0; while i<mid.len() && n<line.len() { line[n]=mid[i]; n+=1; i+=1; }
+    let mut b2 = [0u8; 16]; let s2 = fmt_u32(total, &mut b2);
+    i=0; while i<s2 && n<line.len() { line[n]=b2[i]; n+=1; i+=1; }
+    let suf = b" bytes";
+    i=0; while i<suf.len() && n<line.len() { line[n]=suf[i]; n+=1; i+=1; }
+    if let Ok(s)=core::str::from_utf8(&line[..n]) { term_print_line(s); }
+
+    let mut l2 = [0u8; 48];
+    let p2 = b"free: ";
+    let mut n2=0usize; while n2<p2.len(){l2[n2]=p2[n2]; n2+=1;}
+    let mut b3=[0u8;16]; let s3=fmt_u32(free,&mut b3);
+    i=0; while i<s3 && n2<l2.len(){l2[n2]=b3[i]; n2+=1; i+=1;}
+    let suf2=b" bytes"; i=0; while i<suf2.len() && n2<l2.len(){l2[n2]=suf2[i]; n2+=1; i+=1;}
+    if let Ok(s)=core::str::from_utf8(&l2[..n2]) { term_print_line(s); }
+}
+
 fn hex_u16(v: u16, out: &mut [u8; 4]) {
     let nibbles = [((v>>12)&0xF) as u8, ((v>>8)&0xF) as u8, ((v>>4)&0xF) as u8, (v&0xF) as u8];
     let mut i=0; while i<4 { let x=nibbles[i]; out[i]= if x<10 { b'0'+x } else { b'a'+(x-10) }; i+=1; }
+}
+
+pub fn kernel_cmd(cmd_id: u32, arg2: u32, arg3: u32) -> u32 {
+    match cmd_id {
+        100 => { // initctl
+            term_print_line("microdosl-init.target (systemd-like)");
+            term_print_line("  [OK] serial.service");
+            term_print_line("  [OK] graphics.service");
+            term_print_line("  [OK] gdt.service");
+            term_print_line("  [OK] input.service");
+            term_print_line("  [OK] fat12.service");
+            term_print_line("  [OK] login.service");
+            0
+        }
+        101 => { cmd_cpuinfo(); 0 }
+        102 => { cmd_lspci(); 0 }
+        103 => { cmd_gpuinfo(); 0 }
+        104 => { cmd_cpuinfo(); cmd_lspci(); cmd_gpuinfo(); 0 }
+        105 => {
+            // tar args string ptr/len
+            if arg2 == 0 { cmd_tar(""); return 0; }
+            unsafe {
+                let bytes = core::slice::from_raw_parts(arg2 as *const u8, arg3 as usize);
+                if let Ok(s) = core::str::from_utf8(bytes) { cmd_tar(s); }
+            }
+            0
+        }
+        106 => { term_print_line("Rebooting..."); outb(0x64, 0xFE); 0 }
+        107 => { term_print_line("Halting CPU..."); loop { core::hint::spin_loop(); } }
+        108 => {
+            let r = crate::gdt::current_ring();
+            if r == 0 { term_print_line("Kernel CPL: ring 0"); } else { term_print_line("Kernel CPL: ring 3"); }
+            term_print_line("Commands execute as usermode apps via int 0x80 API.");
+            0
+        }
+        109 => { cmd_usermode_demo(); 0 }
+        _ => u32::MAX,
+    }
 }
 
 fn cmd_cpuinfo() {
@@ -886,6 +1472,107 @@ fn cmd_time() {
     n += fmt_u8_2(min, &mut buf[n..]); buf[n]=b':'; n+=1;
     n += fmt_u8_2(sec, &mut buf[n..]);
     if let Ok(s)=core::str::from_utf8(&buf[..n]) { term_print_line(s); }
+}
+
+fn cmd_uptime() {
+    let ticks = crate::idt::ticks();
+    let secs = ticks / 100;
+    let hundredths = ticks % 100;
+    let mut line = [0u8; 64];
+    let p = b"uptime: ";
+    let mut n = 0usize;
+    while n < p.len() { line[n] = p[n]; n += 1; }
+    let mut b1 = [0u8; 16];
+    let s1 = fmt_u32(secs as u32, &mut b1);
+    let mut i = 0usize;
+    while i < s1 && n < line.len() { line[n] = b1[i]; n += 1; i += 1; }
+    if n < line.len() { line[n] = b'.'; n += 1; }
+    let mut b2 = [0u8; 8];
+    fmt_u8_2(hundredths as u8, &mut b2);
+    i = 0; while i < 2 && n < line.len() { line[n] = b2[i]; n += 1; i += 1; }
+    let suf = b"s (";
+    i = 0; while i < suf.len() && n < line.len() { line[n] = suf[i]; n += 1; i += 1; }
+    let mut b3 = [0u8; 16];
+    let s3 = fmt_u32((ticks & 0xFFFF_FFFF) as u32, &mut b3);
+    i = 0; while i < s3 && n < line.len() { line[n] = b3[i]; n += 1; i += 1; }
+    let suf2 = b" ticks)";
+    i = 0; while i < suf2.len() && n < line.len() { line[n] = suf2[i]; n += 1; i += 1; }
+    if let Ok(s) = core::str::from_utf8(&line[..n]) {
+        term_print_line(s);
+    }
+}
+
+fn cmd_usermode_demo() {
+    term_print_line("Entering ring 3 (usermode) demo...");
+    term_print_line("Ring3 code will call int 0x80 then SYS_EXIT.");
+    let (ticks, api) = crate::usermode::run_demo();
+    let mut line = [0u8; 72];
+    let p = b"Returned to ring 0. ticks=";
+    let mut n = 0usize; while n < p.len() { line[n]=p[n]; n+=1; }
+    let mut b=[0u8;16]; let s=fmt_u32(ticks,&mut b);
+    let mut i=0usize; while i<s && n<line.len(){line[n]=b[i]; n+=1; i+=1;}
+    let p2 = b" api=";
+    i=0; while i<p2.len() && n<line.len(){line[n]=p2[i]; n+=1; i+=1;}
+    let mut b2=[0u8;16]; let s2=fmt_u32(api,&mut b2);
+    i=0; while i<s2 && n<line.len(){line[n]=b2[i]; n+=1; i+=1;}
+    if let Ok(st)=core::str::from_utf8(&line[..n]) { term_print_line(st); }
+    term_print_line("usermode demo: OK");
+}
+
+fn cmd_syscall_demo() {
+    let ticks: u32;
+    let api_ver: u32;
+    let time_packed: u32;
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inout("eax") crate::api::SYS_GET_TICKS => ticks,
+            in("ebx") 0u32,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "int 0x80",
+            inout("eax") crate::api::SYS_SYSINFO => api_ver,
+            in("ebx") 0u32,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "int 0x80",
+            inout("eax") crate::api::SYS_GET_TIME => time_packed,
+            in("ebx") 0u32,
+            in("ecx") 0u32,
+            in("edx") 0u32,
+            options(nostack)
+        );
+    }
+    let mut line = [0u8; 72];
+    let p = b"int 0x80 SYS_GET_TICKS -> ";
+    let mut n = 0usize; while n < p.len() { line[n]=p[n]; n+=1; }
+    let mut b=[0u8;16]; let s=fmt_u32(ticks,&mut b);
+    let mut i=0usize; while i<s && n<line.len(){line[n]=b[i]; n+=1; i+=1;}
+    if let Ok(st)=core::str::from_utf8(&line[..n]) { term_print_line(st); }
+
+    let mut line2 = [0u8; 72];
+    let p2 = b"int 0x80 SYS_SYSINFO   -> API v";
+    let mut n2=0usize; while n2<p2.len(){line2[n2]=p2[n2]; n2+=1;}
+    let mut b2=[0u8;16]; let s2=fmt_u32(api_ver,&mut b2);
+    i=0; while i<s2 && n2<line2.len(){line2[n2]=b2[i]; n2+=1; i+=1;}
+    if let Ok(st)=core::str::from_utf8(&line2[..n2]) { term_print_line(st); }
+
+    let hh = ((time_packed >> 16) & 0xFF) as u8;
+    let mm = ((time_packed >> 8) & 0xFF) as u8;
+    let ss = (time_packed & 0xFF) as u8;
+    let mut line3 = [0u8; 72];
+    let p3 = b"int 0x80 SYS_GET_TIME  -> ";
+    let mut n3=0usize; while n3<p3.len(){line3[n3]=p3[n3]; n3+=1;}
+    fmt_u8_2(hh, &mut line3[n3..]); n3+=2; line3[n3]=b':'; n3+=1;
+    fmt_u8_2(mm, &mut line3[n3..]); n3+=2; line3[n3]=b':'; n3+=1;
+    fmt_u8_2(ss, &mut line3[n3..]); n3+=2;
+    if let Ok(st)=core::str::from_utf8(&line3[..n3]) { term_print_line(st); }
 }
 
 fn fmt_u16(v:u16, out:&mut [u8]) -> usize {

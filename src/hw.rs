@@ -9,39 +9,74 @@ pub struct CpuInfo {
 }
 
 pub fn cpu_info() -> CpuInfo {
-    let mut info = CpuInfo { vendor: [0;12], brand: [0;48], has_sse:false, has_sse2:false, has_apic:false };
+    let mut info = CpuInfo {
+        vendor: [0; 12],
+        brand: [0; 48],
+        has_sse: false,
+        has_sse2: false,
+        has_apic: false,
+    };
     unsafe {
-        let mut a: u32 = 0;
+        let a: u32 = 0;
         let mut b: u32;
         let mut c: u32;
         let mut d: u32;
         // vendor
-        core::arch::asm!("push ebx; cpuid; mov {0:e}, ebx; pop ebx", out(reg) b, inout("eax") a => _, out("ecx") c, out("edx") d);
+        core::arch::asm!(
+            "push ebx; cpuid; mov {0:e}, ebx; pop ebx",
+            out(reg) b,
+            inout("eax") a => _,
+            out("ecx") c,
+            out("edx") d,
+        );
         info.vendor[0..4].copy_from_slice(&b.to_le_bytes());
         info.vendor[4..8].copy_from_slice(&d.to_le_bytes());
         info.vendor[8..12].copy_from_slice(&c.to_le_bytes());
 
         // features
-        let mut a1: u32 = 1; let mut b1: u32 = 0; let mut c1: u32 = 0; let mut d1: u32 = 0;
-        core::arch::asm!("push ebx; cpuid; mov {0:e}, ebx; pop ebx", out(reg) b1, inout("eax") a1 => _, inout("ecx") c1 => _, inout("edx") d1 => _);
-        info.has_sse = (d1 & (1<<25)) != 0;
-        info.has_sse2 = (d1 & (1<<26)) != 0;
-        info.has_apic = (d1 & (1<<9)) != 0;
+        let a1: u32 = 1;
+        let c1: u32 = 0;
+        let mut d1: u32;
+        core::arch::asm!(
+            "push ebx; cpuid; mov {0:e}, ebx; pop ebx",
+            out(reg) _,
+            inout("eax") a1 => _,
+            inout("ecx") c1 => _,
+            out("edx") d1,
+        );
+        info.has_sse = (d1 & (1 << 25)) != 0;
+        info.has_sse2 = (d1 & (1 << 26)) != 0;
+        info.has_apic = (d1 & (1 << 9)) != 0;
 
         // brand
-        let mut max_ext: u32 = 0x8000_0000;
-        let mut b2:u32=0; let mut c2:u32=0; let mut d2:u32=0;
-        core::arch::asm!("push ebx; cpuid; mov {0:e}, ebx; pop ebx", out(reg) b2, inout("eax") max_ext => _, out("ecx") c2, out("edx") d2);
+        let max_ext_in: u32 = 0x8000_0000;
+        let mut max_ext: u32;
+        core::arch::asm!(
+            "push ebx; cpuid; mov {0:e}, ebx; pop ebx",
+            out(reg) _,
+            inout("eax") max_ext_in => max_ext,
+            out("ecx") _,
+            out("edx") _,
+        );
         if max_ext >= 0x8000_0004 {
             for i in 0..3u32 {
-                let mut ea = 0x8000_0002 + i;
-                let mut eb: u32; let mut ec: u32; let mut ed: u32;
-                core::arch::asm!("push ebx; cpuid; mov {0:e}, ebx; pop ebx", out(reg) eb, inout("eax") ea => _, out("ecx") ec, out("edx") ed);
+                let ea_in = 0x8000_0002 + i;
+                let mut ea: u32;
+                let mut eb: u32;
+                let mut ec: u32;
+                let mut ed: u32;
+                core::arch::asm!(
+                    "push ebx; cpuid; mov {0:e}, ebx; pop ebx",
+                    out(reg) eb,
+                    inout("eax") ea_in => ea,
+                    out("ecx") ec,
+                    out("edx") ed,
+                );
                 let off = (i as usize) * 16;
-                info.brand[off..off+4].copy_from_slice(&ea.to_le_bytes());
-                info.brand[off+4..off+8].copy_from_slice(&eb.to_le_bytes());
-                info.brand[off+8..off+12].copy_from_slice(&ec.to_le_bytes());
-                info.brand[off+12..off+16].copy_from_slice(&ed.to_le_bytes());
+                info.brand[off..off + 4].copy_from_slice(&ea.to_le_bytes());
+                info.brand[off + 4..off + 8].copy_from_slice(&eb.to_le_bytes());
+                info.brand[off + 8..off + 12].copy_from_slice(&ec.to_le_bytes());
+                info.brand[off + 12..off + 16].copy_from_slice(&ed.to_le_bytes());
             }
         }
     }

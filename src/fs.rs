@@ -7,6 +7,31 @@ const SECTORS_PER_FAT: usize = 2;
 const SECTORS_PER_CLUSTER: usize = 1;
 
 static mut DISK: [u8; SECTOR_SIZE * SECTOR_COUNT] = [0; SECTOR_SIZE * SECTOR_COUNT];
+static mut DISK_PERSISTENT: bool = false;
+
+fn disk_write_sector(sector: usize) {
+    unsafe {
+        if !DISK_PERSISTENT { return; }
+        if sector >= SECTOR_COUNT { return; }
+        let mut buf = [0u8; 512];
+        let src = sector * SECTOR_SIZE;
+        buf.copy_from_slice(&DISK[src..src + SECTOR_SIZE]);
+        let _ = crate::ata::write_sector(sector as u32, &buf);
+    }
+}
+
+fn disk_write_range(byte_off: usize, len: usize) {
+    if len == 0 { return; }
+    let start = byte_off / SECTOR_SIZE;
+    let end = (byte_off + len - 1) / SECTOR_SIZE;
+    let mut s = start;
+    while s <= end { disk_write_sector(s); s += 1; }
+}
+
+fn disk_sync_all() {
+    let mut s = 0usize;
+    while s < SECTOR_COUNT { disk_write_sector(s); s += 1; }
+}
 
 fn root_dir_sectors() -> usize {
     (ROOT_ENTRIES * 32).div_ceil(SECTOR_SIZE)
@@ -29,7 +54,7 @@ fn dwrite_u32(off: usize, val: u32) {
     unsafe { DISK[off] = bytes[0]; DISK[off+1] = bytes[1]; DISK[off+2]=bytes[2]; DISK[off+3]=bytes[3]; }
 }
 
-pub fn init() {
+fn format_ram_fs() {
     unsafe {
         let mut i = 0usize;
         while i < DISK.len() { DISK[i] = 0; i += 1; }
@@ -37,7 +62,7 @@ pub fn init() {
     unsafe {
         DISK[0] = 0xEB; DISK[1] = 0x3C; DISK[2] = 0x90;
     }
-    let name = b"MicroDOSL";
+    let name = b"MICRODOS";
     let mut j=0; while j<name.len(){ unsafe{ DISK[3+j]=name[j]; } j+=1; }
     dwrite_u16(11, SECTOR_SIZE as u16);
     unsafe { DISK[13] = SECTORS_PER_CLUSTER as u8; }
@@ -68,6 +93,42 @@ pub fn init() {
         create_file(b"HELLO   TXT", b"Hello from FAT12 on MicroDOSL.\n");
         create_file(b"SYSTEM  INF", b"OS=MicroDOSL\nVERSION=0.4.0\nFS=FAT12\nARCH=i686\n");
     }
+}
+
+pub fn init() {
+    unsafe { DISK_PERSISTENT = false; }
+    // Try ATA PIO disk (second disk in QEMU). If present and has our FS signature, load it.
+    if crate::ata::init() {
+        let mut ok = true;
+        let mut sector = 0usize;
+        while sector < SECTOR_COUNT {
+            let mut buf = [0u8; 512];
+            if !crate::ata::read_sector(sector as u32, &mut buf) { ok = false; break; }
+            unsafe {
+                let dst = sector * SECTOR_SIZE;
+                DISK[dst..dst + SECTOR_SIZE].copy_from_slice(&buf);
+            }
+            sector += 1;
+        }
+        let sig_ok = unsafe { DISK[510] == 0x55 && DISK[511] == 0xAA };
+        let magic_ok = unsafe { &DISK[3..11] == b"MICRODOS" };
+        if ok && sig_ok && magic_ok {
+            unsafe { DISK_PERSISTENT = true; }
+            crate::serial::_print(format_args!("FAT: loaded persistent FS from ATA disk\n"));
+            return;
+        }
+        if ok {
+            // Disk present but not formatted for our FS: format and persist.
+            crate::serial::_print(format_args!("FAT: ATA disk present, formatting persistent FS\n"));
+            format_ram_fs();
+            unsafe { DISK_PERSISTENT = true; }
+            disk_sync_all();
+            return;
+        }
+    }
+    // Fallback RAM disk
+    format_ram_fs();
+    crate::serial::_print(format_args!("FAT: using RAM disk (no persistent ATA)\n"));
 }
 
 fn write_u16(buf: &mut [u8], off: usize, val: u16) {
@@ -189,6 +250,7 @@ unsafe fn create_file(name11: &[u8; 11], data: &[u8]) -> bool {
     DISK[off+26] = bytes[0]; DISK[off+27] = bytes[1];
     let bytes = (data.len() as u32).to_le_bytes();
     DISK[off+28] = bytes[0]; DISK[off+29] = bytes[1]; DISK[off+30] = bytes[2]; DISK[off+31] = bytes[3];
+    disk_sync_all();
     true
 }
 
@@ -294,4 +356,114 @@ pub fn name_to_string(name: &[u8;11], out: &mut [u8; 12]) -> usize {
         j=8; while j<11 && name[j]!=b' ' { out[n]=name[j]; n+=1; j+=1; }
     }
     n
+}
+
+pub fn delete_file(name_query: &str) -> bool {
+    let mut target = [b' '; 11];
+    encode_name(name_query, &mut target);
+    unsafe {
+        let root_start = (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) * SECTOR_SIZE;
+        let mut e = 0usize;
+        while e < ROOT_ENTRIES {
+            let off = root_start + e * 32;
+            let first = DISK[off];
+            if first == 0x00 {
+                break;
+            }
+            if first != 0xE5 {
+                let mut same = true;
+                let mut i = 0usize;
+                while i < 11 {
+                    if DISK[off + i] != target[i] {
+                        same = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if same {
+                    // free cluster chain
+                    let mut cluster = read_u16_disk(off + 26);
+                    let mut guard = 0usize;
+                    while cluster >= 2 && cluster < 0xFF8 && guard < total_clusters() + 4 {
+                        let next = get_fat_entry(cluster);
+                        set_fat_entry(cluster, 0);
+                        cluster = next;
+                        guard += 1;
+                    }
+                    // mark directory entry deleted
+                    DISK[off] = 0xE5;
+                    // clear size/cluster
+                    DISK[off + 26] = 0;
+                    DISK[off + 27] = 0;
+                    DISK[off + 28] = 0;
+                    DISK[off + 29] = 0;
+                    DISK[off + 30] = 0;
+                    DISK[off + 31] = 0;
+                    disk_sync_all();
+                    return true;
+                }
+            }
+            e += 1;
+        }
+    }
+    false
+}
+
+pub fn write_file(name: &str, data: &[u8]) -> bool {
+    // overwrite semantics: delete existing then create
+    let _ = delete_file(name);
+    create_file_public(name, data)
+}
+
+pub fn stat_file(name_query: &str) -> Option<(u32, u16)> {
+    let mut target = [b' '; 11];
+    encode_name(name_query, &mut target);
+    unsafe {
+        let root_start = (RESERVED_SECTORS + FAT_COUNT * SECTORS_PER_FAT) * SECTOR_SIZE;
+        let mut e = 0usize;
+        while e < ROOT_ENTRIES {
+            let off = root_start + e * 32;
+            let first = DISK[off];
+            if first == 0x00 {
+                break;
+            }
+            if first != 0xE5 {
+                let mut same = true;
+                let mut i = 0usize;
+                while i < 11 {
+                    if DISK[off + i] != target[i] {
+                        same = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if same {
+                    let size = read_u32_disk(off + 28);
+                    let cluster = read_u16_disk(off + 26);
+                    return Some((size, cluster));
+                }
+            }
+            e += 1;
+        }
+    }
+    None
+}
+
+pub fn total_space() -> usize {
+    total_clusters() * SECTOR_SIZE
+}
+
+pub fn used_space() -> usize {
+    unsafe {
+        let total = total_clusters() as u16;
+        let mut used = 0usize;
+        let mut c = 2u16;
+        while c < total + 2 {
+            if get_fat_entry(c) != 0 {
+                used += SECTOR_SIZE;
+            }
+            c += 1;
+        }
+        used
+    }
 }

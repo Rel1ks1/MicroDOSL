@@ -2,19 +2,28 @@
 #![no_main]
 
 mod api;
+mod ata;
 mod archive;
 mod desktop;
+mod elf;
+mod events;
 mod font;
 mod fs;
 mod gdt;
 mod graphics;
 mod hw;
 mod icons;
+mod idt;
 mod init;
 mod keyboard;
 mod mouse;
+mod paging;
 mod ports;
+mod sched;
 mod serial;
+mod sync;
+mod userapps;
+mod usermode;
 mod vga_buffer;
 
 use core::panic::PanicInfo;
@@ -30,8 +39,9 @@ core::arch::global_asm!(
 
     .section .bss, "aw", @nobits
     .align 16
+    .global stack_top
 stack_bottom:
-    .skip 16384
+    .skip 65536
 stack_top:
 
     .section .text

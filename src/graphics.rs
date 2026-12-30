@@ -57,6 +57,10 @@ fn find_lfb() -> usize {
     0xFD00_0000
 }
 
+pub fn lfb_addr() -> usize {
+    unsafe { FB_ADDR }
+}
+
 pub fn init() {
     let fb = find_lfb();
     unsafe { FB_ADDR = fb; }

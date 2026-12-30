@@ -3,8 +3,39 @@ use crate::mouse;
 static mut SHIFT: bool = false;
 static mut CAPS: bool = false;
 
+pub const KEY_UP: char = '\x11';
+pub const KEY_DOWN: char = '\x12';
+pub const KEY_LEFT: char = '\x13';
+pub const KEY_RIGHT: char = '\x14';
+pub const KEY_PGUP: char = '\x15';
+pub const KEY_PGDN: char = '\x16';
+pub const KEY_HOME: char = '\x01';
+pub const KEY_END: char = '\x05';
+pub const KEY_DELETE: char = '\x7f';
+
 pub fn read_char() -> Option<char> {
     let scancode = mouse::pop_key()?;
+
+    // Extended scancode prefix
+    if scancode == 0xE0 {
+        let ext = mouse::pop_key()?;
+        if ext & 0x80 != 0 {
+            return None; // extended key release
+        }
+        return match ext {
+            0x48 => Some(KEY_UP),
+            0x50 => Some(KEY_DOWN),
+            0x4B => Some(KEY_LEFT),
+            0x4D => Some(KEY_RIGHT),
+            0x49 => Some(KEY_PGUP),
+            0x51 => Some(KEY_PGDN),
+            0x47 => Some(KEY_HOME),
+            0x4F => Some(KEY_END),
+            0x53 => Some(KEY_DELETE),
+            _ => None,
+        };
+    }
+
     // Key release
     if scancode & 0x80 != 0 {
         let released = scancode & 0x7F;

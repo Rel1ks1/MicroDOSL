@@ -25,6 +25,13 @@ SECTIONS
         *(.rodata .rodata.*)
     } :load
 
+    .user_builtins ALIGN(4K) :
+    {
+        __user_builtins_start = .;
+        *(.user_builtins .user_builtins.*)
+        __user_builtins_end = .;
+    } :load
+
     .note ALIGN(4) :
     {
         *(.note .note.*)

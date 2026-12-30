@@ -76,7 +76,7 @@ static mut KEY_QUEUE: [u8; 32] = [0; 32];
 static mut KEY_HEAD: usize = 0;
 static mut KEY_TAIL: usize = 0;
 
-fn push_key(sc: u8) {
+pub fn push_key(sc: u8) {
     unsafe {
         let next = (KEY_HEAD + 1) % 32;
         if next != KEY_TAIL {
@@ -96,7 +96,8 @@ pub fn pop_key() -> Option<u8> {
 }
 
 pub fn poll() {
-    // Drain available bytes
+    // Legacy polling mode (disabled when IRQ-driven input is active).
+    // Kept for fallback/debug.
     for _ in 0..64 {
         let status = inb(STATUS_PORT);
         if status & 0x01 == 0 {
@@ -108,12 +109,12 @@ pub fn poll() {
             continue;
         }
         unsafe {
-            handle_byte(byte);
+            handle_mouse_byte(byte);
         }
     }
 }
 
-unsafe fn handle_byte(byte: u8) {
+pub unsafe fn handle_mouse_byte(byte: u8) {
     // sync: first byte must have bit 3 set
     if PACKET_INDEX == 0 && (byte & 0x08) == 0 {
         return;
@@ -148,6 +149,12 @@ unsafe fn handle_byte(byte: u8) {
     if MOUSE_Y >= crate::graphics::HEIGHT as i32 { MOUSE_Y = crate::graphics::HEIGHT as i32 - 1; }
 
     MOUSE_BUTTONS = flags & 0x07;
+    crate::events::push_event(crate::events::InputEvent::Mouse {
+        x: MOUSE_X,
+        y: MOUSE_Y,
+        buttons: MOUSE_BUTTONS,
+    });
+    crate::sched::wake_input_task();
 }
 
 pub fn state() -> (i32, i32, u8) {

@@ -1,5 +1,5 @@
 use crate::fs;
-use crate::graphics::{self, *};
+use crate::graphics;
 use crate::mouse;
 use crate::serial;
 
@@ -17,20 +17,30 @@ pub fn run() -> BootStatus {
     draw_boot_screen("Initializing graphics...", 0);
     serial_log("[OK] graphics\n");
 
+    unsafe { crate::paging::init(); }
+    serial_log("[OK] paging\n");
+
     draw_boot_screen("Loading GDT (ring 0/3)...", 1);
     crate::gdt::init();
     serial_log("[OK] gdt/rings\n");
 
-    draw_boot_screen("Initializing PS/2 mouse...", 2);
-    mouse::init();
-    serial_log("[OK] mouse\n");
+    draw_boot_screen("Initializing IDT + PIC + PIT...", 2);
+    crate::idt::init();
+    serial_log("[OK] idt/pit\n");
 
-    draw_boot_screen("Mounting FAT12 filesystem...", 3);
+    draw_boot_screen("Initializing PS/2 mouse/kbd...", 3);
+    mouse::init();
+    crate::idt::enable_input_irqs();
+    serial_log("[OK] mouse/keyboard\n");
+
+    // Enable preemptive scheduler (task0 bootstrap + idle). Debug switches in sched.rs.
+    crate::sched::init();
+    crate::sched::spawn_idle_task();
+    serial_log("[OK] scheduler (kernel + idle task)\n");
+
+    draw_boot_screen("Mounting FAT12 filesystem...", 4);
     fs::init();
     serial_log("[OK] fat12\n");
-
-    draw_boot_screen("Starting systemd-like services...", 4);
-    serial_log("[OK] microdosl-init.target\n");
 
     draw_boot_screen("Starting login service...", 5);
     serial_log("[OK] init complete\n");
@@ -40,7 +50,11 @@ pub fn run() -> BootStatus {
         core::hint::spin_loop();
     }
 
-    BootStatus { graphics_ok: true, mouse_ok: true, fs_ok: true }
+    BootStatus {
+        graphics_ok: true,
+        mouse_ok: true,
+        fs_ok: true,
+    }
 }
 
 fn serial_log(s: &str) {
@@ -55,7 +69,8 @@ fn draw_boot_screen(status: &str, step: usize) {
     let items = [
         "serial      : ready",
         "graphics    : VBE 800x600x32",
-        "mouse       : PS/2",
+        "gdt/idt     : rings + interrupts",
+        "mouse/kbd   : PS/2 IRQ1/IRQ12",
         "filesystem  : FAT12 (RAM disk)",
         "login       : pending",
     ];
@@ -65,7 +80,6 @@ fn draw_boot_screen(status: &str, step: usize) {
     while i < items.len() {
         let color = if i < step + 1 { 0x86EFAC } else { 0x9CA3AF };
         let prefix = if i < step + 1 { "[OK] " } else { "[..] " };
-        // draw prefix
         graphics::draw_text(220, y, prefix, color, None);
         graphics::draw_text(260, y, items[i], color, None);
         y += 24;
@@ -74,7 +88,7 @@ fn draw_boot_screen(status: &str, step: usize) {
 
     graphics::fill_rect(180, 420, 440, 18, 0x1F2937);
     graphics::draw_rect(180, 420, 440, 18, 0x64748B);
-    let progress = ((step + 1) * 100 / 5) as i32;
+    let progress = ((step + 1) * 100 / 6) as i32;
     let w = (440 - 4) * progress / 100;
     graphics::fill_rect(182, 422, w, 14, 0x3B82F6);
     graphics::draw_text(180, 450, status, 0xCBD5E1, None);

@@ -12,6 +12,7 @@ cargo +nightly build
 
 mkdir -p build/boot/grub
 cp target/i686-unknown-none/debug/rust-os build/boot/kernel.elf
+cp target/i686-unknown-none/debug/rust-os build/boot/microdosl.elf
 cp target/i686-unknown-none/debug/rust-os build/vmlinuz-microdosl
 
 cat > build/boot/grub/grub.cfg << 'CFG'
